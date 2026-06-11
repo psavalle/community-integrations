@@ -181,7 +181,7 @@ def test_handle_output_merges_default_table_properties_on_create():
 
 
 def test_handle_output_alters_user_properties_on_existing_table():
-    connection, obj, writer = _connection(table_exists=True)
+    connection, obj, _writer = _connection(table_exists=True)
     handler = SparkIcebergTypeHandler()
     handler.handle_output(
         context=_output_context(
@@ -298,7 +298,7 @@ def test_read_without_options_uses_sql():
 def test_handle_output_emits_metadata():
     snap_row = MagicMock()
     snap_row.asDict.return_value = {"snapshot_id": 123, "operation": "append"}
-    connection, obj, writer = _connection(table_exists=False, snapshots=[snap_row])
+    connection, obj, _writer = _connection(table_exists=False, snapshots=[snap_row])
     context = _output_context()
 
     handler = SparkIcebergTypeHandler()

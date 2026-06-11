@@ -15,11 +15,11 @@ from pyiceberg import table as ibt
 from pyiceberg.catalog import Catalog
 from pyiceberg.io import S3_FORCE_VIRTUAL_ADDRESSING, S3_RETRY_STRATEGY_IMPL
 
-logger = logging.getLogger("dagster_iceberg.io_manager.polars")
-
 from dagster_iceberg import handler as _handler
 from dagster_iceberg import io_manager as _io_manager
 from dagster_iceberg._utils import DagsterPartitionToPolarsSqlPredicateMapper, preview
+
+logger = logging.getLogger("dagster_iceberg.io_manager.polars")
 
 PolarsTypes = Union[pl.LazyFrame, pl.DataFrame]  # noqa: UP007, avoid `autodoc` failure
 
