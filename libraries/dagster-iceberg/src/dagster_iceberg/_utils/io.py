@@ -27,12 +27,73 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import pyarrow as pa
+    from dagster import MetadataValue
     from dagster._core.storage.db_io_manager import TablePartitionDimension, TableSlice
     from pyiceberg.catalog import Catalog
     from pyiceberg.partitioning import PartitionSpec
     from pyiceberg.schema import Schema
 
 logger = logging.getLogger("dagster_iceberg._utils.io")
+
+DEFAULT_PROPERTY_NAME_PREFIX: Final[str] = ""
+
+
+def build_dagster_properties(
+    dagster_run_id: str,
+    dagster_partition_key: str | None = None,
+    property_name_prefix: str = DEFAULT_PROPERTY_NAME_PREFIX,
+    include_partition_key: bool = False,
+) -> dict[str, str]:
+    """Build the dagster-managed table/snapshot properties common to all flows.
+
+    Returns keys ``created-by``, ``dagster-run-id``, ``pyiceberg-version`` and
+    ``dagster-iceberg-version``. When ``include_partition_key`` is True and
+    ``dagster_partition_key`` is not None, ``dagster-partition-key`` is also added.
+
+    When ``property_name_prefix`` is non-empty, every key is prefixed with it
+    (e.g. ``dagster/dagster-run-id``). The default empty prefix reproduces the
+    historical, unprefixed property names.
+
+    Args:
+        dagster_run_id (str): Dagster run ID.
+        dagster_partition_key (str | None): Dagster partition key.
+        property_name_prefix (str): Optional prefix applied to every key.
+        include_partition_key (bool): Whether to include ``dagster-partition-key``.
+
+    Returns:
+        dict[str, str]: The dagster-managed properties.
+    """
+    properties = {
+        "created-by": "dagster",
+        "dagster-run-id": dagster_run_id,
+        "pyiceberg-version": pyiceberg_version,
+        "dagster-iceberg-version": dagster_iceberg_version,
+    }
+    if include_partition_key and dagster_partition_key is not None:
+        properties["dagster-partition-key"] = dagster_partition_key
+    if property_name_prefix:
+        properties = {f"{property_name_prefix}{k}": v for k, v in properties.items()}
+    return properties
+
+
+def build_column_schema_metadata(fields: list[dict]) -> MetadataValue:
+    """Build a Dagster table-schema metadata value from a list of column dicts.
+
+    Args:
+        fields (list[dict]): A list of ``{"name": ..., "type": ...}`` dicts.
+
+    Returns:
+        MetadataValue: A ``MetadataValue.table_schema`` describing the columns.
+    """
+    from dagster import MetadataValue, TableColumn, TableSchema
+
+    return MetadataValue.table_schema(
+        TableSchema(
+            columns=[
+                TableColumn(name=str(f["name"]), type=str(f["type"])) for f in fields
+            ],
+        ),
+    )
 
 
 class WriteMode(Enum):
