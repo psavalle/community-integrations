@@ -134,6 +134,7 @@ def table_writer(
     table_properties: dict[str, str] | None = None,
     write_mode: WriteMode = DEFAULT_WRITE_MODE,
     upsert_options: UpsertOptions | None = None,
+    property_name_prefix: str = DEFAULT_PROPERTY_NAME_PREFIX,
 ) -> None:
     """Writes data to an iceberg table
 
@@ -152,6 +153,7 @@ def table_writer(
         table_properties (dict[str, str] | None): Table properties
         write_mode (WriteMode): Write mode to use, e.g. append, overwrite, upsert
         upsert_options (UpsertOptions | None): Options to pass to pyiceberg's upsert operation, such as join columns and insert / update behavior
+        property_name_prefix (str): Optional prefix applied to dagster-managed table and snapshot property keys (e.g. 'dagster/'). User-supplied table_properties are never prefixed.
 
     Raises:
         ValueError: Raised when partition dimension metadata is not set on an
@@ -162,16 +164,16 @@ def table_writer(
         ValueError: Raised when upsert_options are not provided when using upsert write mode
     """
     table_path = f"{table_slice.schema}.{table_slice.table}"
-    base_properties = {
-        "created-by": "dagster",
-        "dagster-run-id": dagster_run_id,
-        "pyiceberg-version": pyiceberg_version,
-        "dagster-iceberg-version": dagster_iceberg_version,
-    }
+    snapshot_properties = build_dagster_properties(
+        dagster_run_id=dagster_run_id,
+        dagster_partition_key=dagster_partition_key,
+        property_name_prefix=property_name_prefix,
+        include_partition_key=True,
+    )
     logger.debug(
         "Writing data to table %s with properties %s",
         table_path,
-        base_properties,
+        snapshot_properties,
     )
     # In practice, partition_dimensions is an empty list for unpartitioned assets and not None
     #  even though it's the default value.
@@ -252,11 +254,6 @@ def table_writer(
     else:
         row_filter = iceberg_table.ALWAYS_TRUE
 
-    snapshot_properties = (
-        base_properties | {"dagster-partition-key": dagster_partition_key}
-        if dagster_partition_key is not None
-        else base_properties
-    )
     if write_mode == WriteMode.append:
         append_to_table(table=table, data=data, snapshot_properties=snapshot_properties)
     elif write_mode == WriteMode.overwrite:

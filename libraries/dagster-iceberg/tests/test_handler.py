@@ -137,6 +137,7 @@ def test_handle_output_metadata_passing(
         write_mode=expected_write_mode,
         partition_field_name_prefix="part",
         upsert_options=None,
+        property_name_prefix="",
     )
 
 
@@ -256,6 +257,43 @@ def test_get_partition_field_name_prefix_invalid_config_type(
         match="Unable to retrieve partition_field_name_prefix from `config` attribute",
     ):
         mock_type_handler._get_partition_field_name_prefix(context)
+
+
+@pytest.mark.parametrize(
+    ("resource_config", "definition_metadata", "expected_prefix"),
+    [
+        ({"config": {"property_name_prefix": "dagster/"}}, {}, "dagster/"),
+        (
+            {
+                "config": IcebergCatalogConfig(
+                    properties={"test": "value"}, property_name_prefix="ns/"
+                )
+            },
+            {},
+            "ns/",
+        ),
+        ({"config": {}}, {}, ""),
+        ({"config": IcebergCatalogConfig(properties={"test": "value"})}, {}, ""),
+        (None, {}, ""),
+        (
+            {"config": {"property_name_prefix": "config/"}},
+            {"property_name_prefix": "metadata/"},
+            "metadata/",
+        ),
+    ],
+)
+def test_get_property_name_prefix(
+    mock_type_handler: MockTypeHandler,
+    resource_config: dict,
+    definition_metadata: dict,
+    expected_prefix: str,
+):
+    """property_name_prefix resolves from config with definition-metadata override."""
+    context = build_output_context(
+        resource_config=resource_config,
+        definition_metadata=definition_metadata,
+    )
+    assert mock_type_handler._get_property_name_prefix(context) == expected_prefix
 
 
 def test_handle_output_upsert_with_definition_metadata(

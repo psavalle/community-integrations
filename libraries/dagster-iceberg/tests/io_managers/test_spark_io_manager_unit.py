@@ -1,0 +1,137 @@
+"""Mocked unit tests for the Spark Iceberg IO manager.
+
+Unlike ``test_spark_io_manager.py`` (which talks to a real Spark Connect cluster and
+is skipped on CI), these tests mock the SparkSession/DataFrame so they run anywhere
+pyspark is importable.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+pytest.importorskip("pyspark")
+
+from dagster._core.storage.db_io_manager import TableSlice
+
+from dagster_iceberg.io_manager.spark import (
+    SparkIcebergDbClient,
+    SparkIcebergTypeHandler,
+)
+
+
+def _chainable_writer() -> MagicMock:
+    """A writer mock whose builder methods return the writer itself."""
+    writer = MagicMock()
+    writer.option.return_value = writer
+    writer.options.return_value = writer
+    writer.tableProperty.return_value = writer
+    writer.partitionedBy.return_value = writer
+    return writer
+
+
+def _output_context(
+    *,
+    resource_config: dict | None = None,
+    run_id: str = "run-123",
+    partition_key: str | None = None,
+) -> MagicMock:
+    context = MagicMock()
+    context.resource_config = resource_config
+    context.run_id = run_id
+    context.has_asset_partitions = partition_key is not None
+    context.partition_key = partition_key
+    return context
+
+
+def _table_slice() -> TableSlice:
+    return TableSlice(table="t", schema="db", partition_dimensions=[])
+
+
+def _connection(*, table_exists: bool) -> tuple[MagicMock, MagicMock, MagicMock]:
+    connection = MagicMock()
+    connection.catalog.tableExists.return_value = table_exists
+    writer = _chainable_writer()
+    obj = MagicMock()
+    obj.writeTo.return_value = writer
+    return connection, obj, writer
+
+
+# --- nested namespaces (req 1) -------------------------------------------------
+
+
+def test_ensure_schema_exists_nested():
+    connection = MagicMock()
+    SparkIcebergDbClient.ensure_schema_exists(
+        context=MagicMock(),
+        table_slice=TableSlice(
+            table="t", schema="top.nested.deep", database="cat", partition_dimensions=[]
+        ),
+        connection=connection,
+    )
+    issued = [call.args[0] for call in connection.sql.call_args_list]
+    assert issued == [
+        "CREATE SCHEMA IF NOT EXISTS cat.top",
+        "CREATE SCHEMA IF NOT EXISTS cat.top.nested",
+        "CREATE SCHEMA IF NOT EXISTS cat.top.nested.deep",
+    ]
+
+
+# --- dagster-managed properties (req 6) ----------------------------------------
+
+
+def test_handle_output_sets_dagster_properties_on_create():
+    connection, obj, writer = _connection(table_exists=False)
+    handler = SparkIcebergTypeHandler()
+    handler.handle_output(
+        context=_output_context(run_id="run-abc"),
+        table_slice=_table_slice(),
+        obj=obj,
+        connection=connection,
+    )
+    # snapshot-property options carry the dagster-managed keys
+    snapshot_opts = {
+        call.args[0]: call.args[1] for call in writer.option.call_args_list
+    }
+    assert snapshot_opts["snapshot-property.dagster-run-id"] == "run-abc"
+    assert snapshot_opts["snapshot-property.created-by"] == "dagster"
+    # table properties mirrored on create
+    table_props = {
+        call.args[0]: call.args[1] for call in writer.tableProperty.call_args_list
+    }
+    assert table_props["dagster-run-id"] == "run-abc"
+    writer.create.assert_called_once()
+
+
+def test_handle_output_prefixes_dagster_properties():
+    connection, obj, writer = _connection(table_exists=False)
+    handler = SparkIcebergTypeHandler()
+    handler.handle_output(
+        context=_output_context(
+            resource_config={"property_name_prefix": "dagster/"}, run_id="run-xyz"
+        ),
+        table_slice=_table_slice(),
+        obj=obj,
+        connection=connection,
+    )
+    snapshot_opts = {
+        call.args[0]: call.args[1] for call in writer.option.call_args_list
+    }
+    assert snapshot_opts["snapshot-property.dagster/dagster-run-id"] == "run-xyz"
+    assert "snapshot-property.dagster-run-id" not in snapshot_opts
+
+
+def test_handle_output_existing_table_overwrites_partitions():
+    connection, obj, writer = _connection(table_exists=True)
+    handler = SparkIcebergTypeHandler()
+    handler.handle_output(
+        context=_output_context(),
+        table_slice=_table_slice(),
+        obj=obj,
+        connection=connection,
+    )
+    writer.overwritePartitions.assert_called_once()
+    writer.create.assert_not_called()
+    # tableProperty is only valid on create, so it must not be used here.
+    writer.tableProperty.assert_not_called()

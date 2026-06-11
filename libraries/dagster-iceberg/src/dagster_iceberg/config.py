@@ -6,6 +6,7 @@ from pydantic import Field, model_validator
 
 from dagster_iceberg._utils import (
     DEFAULT_PARTITION_FIELD_NAME_PREFIX,
+    DEFAULT_PROPERTY_NAME_PREFIX,
     UpsertOptions,  # noqa: F401 - can be used for type validation in asset metadata
     preview,
 )
@@ -53,6 +54,12 @@ class IcebergCatalogConfig(Config):
     partition_field_name_prefix: str = Field(
         default=DEFAULT_PARTITION_FIELD_NAME_PREFIX,
         description="Prefix to apply to the partition field names. This is required to avoid conflicts with schema field names when defining partitions using non-identity transforms in pyiceberg 0.10.0+. Defaults to 'part'.",
+    )
+    property_name_prefix: str = Field(
+        default=DEFAULT_PROPERTY_NAME_PREFIX,
+        description="Optional prefix applied to dagster-managed table and snapshot "
+        "property keys (e.g. 'dagster/' produces 'dagster/dagster-run-id'). User-supplied "
+        "table properties are never prefixed. Empty by default for backward compatibility.",
     )
 
     @model_validator(mode="after")

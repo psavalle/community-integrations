@@ -16,6 +16,7 @@ from pyiceberg.catalog import Catalog
 
 from dagster_iceberg._utils import (
     DEFAULT_PARTITION_FIELD_NAME_PREFIX,
+    DEFAULT_PROPERTY_NAME_PREFIX,
     DEFAULT_WRITE_MODE,
     WriteMode,
     preview,
@@ -65,6 +66,7 @@ class IcebergBaseTypeHandler(DbTypeHandler[U], Generic[U]):
         schema_update_mode = metadata.get("schema_update_mode", "error")
 
         partition_field_name_prefix = self._get_partition_field_name_prefix(context)
+        property_name_prefix = self._get_property_name_prefix(context)
         write_mode_with_output_override = self._get_write_mode(context)
         upsert_options = self._get_upsert_options(
             context, write_mode_with_output_override
@@ -84,6 +86,7 @@ class IcebergBaseTypeHandler(DbTypeHandler[U], Generic[U]):
             write_mode=write_mode_with_output_override,
             partition_field_name_prefix=partition_field_name_prefix,
             upsert_options=upsert_options,
+            property_name_prefix=property_name_prefix,
         )
 
         table_ = connection.load_table(f"{table_slice.schema}.{table_slice.table}")
@@ -127,6 +130,28 @@ class IcebergBaseTypeHandler(DbTypeHandler[U], Generic[U]):
 
         return context.definition_metadata.get(
             "partition_field_name_prefix", partition_field_name_prefix
+        )
+
+    def _get_property_name_prefix(self, context: OutputContext) -> str:
+        """Get property_name_prefix from asset definition metadata if available, otherwise fall back to IO manager config."""
+        if context.resource_config is None:
+            # This doesn't seem to ever actually happen, but that's the way OutputContext is typed
+            return context.definition_metadata.get(
+                "property_name_prefix", DEFAULT_PROPERTY_NAME_PREFIX
+            )
+
+        config = context.resource_config.get("config", {})
+        if isinstance(config, dict):
+            property_name_prefix = config.get(
+                "property_name_prefix", DEFAULT_PROPERTY_NAME_PREFIX
+            )
+        elif isinstance(config, IcebergCatalogConfig):
+            property_name_prefix = config.property_name_prefix
+        else:
+            property_name_prefix = DEFAULT_PROPERTY_NAME_PREFIX
+
+        return context.definition_metadata.get(
+            "property_name_prefix", property_name_prefix
         )
 
     def _get_write_mode(self, context: OutputContext) -> WriteMode:

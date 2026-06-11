@@ -113,6 +113,50 @@ class TestTableWriter:
             identifier_=identifier_,
         )
 
+    def test_property_name_prefix(
+        self, namespace: str, catalog: Catalog, data: pa.Table
+    ):
+        table_ = "handler_data_table_writer_property_prefix"
+        identifier_ = f"{namespace}.{table_}"
+        run_id = str(uuid4())
+        io.table_writer(
+            table_slice=TableSlice(
+                table=table_, schema=namespace, partition_dimensions=[]
+            ),
+            data=data,
+            catalog=catalog,
+            schema_update_mode="update",
+            partition_spec_update_mode="update",
+            dagster_run_id=run_id,
+            write_mode=io.WriteMode.overwrite,
+            property_name_prefix="dagster/",
+        )
+        summary = catalog.load_table(identifier_).current_snapshot().summary
+        assert summary.additional_properties["dagster/dagster-run-id"] == run_id
+        assert summary.additional_properties["dagster/created-by"] == "dagster"
+        # Unprefixed keys must not be present when a prefix is configured.
+        assert "dagster-run-id" not in summary.additional_properties
+
+    def test_property_name_prefix_default_is_unprefixed(
+        self, namespace: str, catalog: Catalog, data: pa.Table
+    ):
+        table_ = "handler_data_table_writer_no_prefix"
+        identifier_ = f"{namespace}.{table_}"
+        run_id = str(uuid4())
+        io.table_writer(
+            table_slice=TableSlice(
+                table=table_, schema=namespace, partition_dimensions=[]
+            ),
+            data=data,
+            catalog=catalog,
+            schema_update_mode="update",
+            partition_spec_update_mode="update",
+            dagster_run_id=run_id,
+            write_mode=io.WriteMode.overwrite,
+        )
+        summary = catalog.load_table(identifier_).current_snapshot().summary
+        assert summary.additional_properties["dagster-run-id"] == run_id
+
 
 class TestTableWriterPartitioned:
     def _partition_dimensions(self) -> list[TablePartitionDimension]:

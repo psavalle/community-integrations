@@ -27,6 +27,10 @@ from dagster._core.storage.db_io_manager import (
 from pydantic import Field
 
 from dagster_iceberg._utils import preview
+from dagster_iceberg._utils.io import (
+    DEFAULT_PROPERTY_NAME_PREFIX,
+    build_dagster_properties,
+)
 
 try:
     from dagster._core.definitions.partitions.schedule_type import (  # type: ignore[reportMissingImports]
@@ -55,18 +59,45 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
         """Writes a PySpark dataframe to an Iceberg table."""
         table_name = SparkIcebergDbClient.get_table_name(table_slice)
         table_exists = connection.catalog.tableExists(table_name)
+
+        resource_config = context.resource_config or {}
+        property_name_prefix = (
+            resource_config.get("property_name_prefix") or DEFAULT_PROPERTY_NAME_PREFIX
+        )
+        dagster_partition_key = (
+            context.partition_key if context.has_asset_partitions else None
+        )
+        dagster_properties = build_dagster_properties(
+            dagster_run_id=context.run_id,
+            dagster_partition_key=dagster_partition_key,
+            property_name_prefix=property_name_prefix,
+            include_partition_key=True,
+        )
+
         writer = obj.writeTo(table_name)
+        # Record dagster-managed properties in the snapshot summary on every write
+        # (parity with the pyiceberg flow's snapshot_properties).
+        for key, value in dagster_properties.items():
+            writer = writer.option(f"snapshot-property.{key}", value)
+
         mode = "overwritePartitions" if table_exists else "create"
-        if table_slice.partition_dimensions and mode == "create":
-            partition_transforms = _partition_transforms(context.asset_partitions_def)
-            writer = writer.partitionedBy(
-                *[
-                    partition_transform(partition_dimension.partition_expr)
-                    for partition_transform, partition_dimension in zip(
-                        partition_transforms, table_slice.partition_dimensions
-                    )
-                ]
-            )
+        if mode == "create":
+            # tableProperty is only valid on create; mirror the dagster-managed
+            # properties onto the table itself, like the pyiceberg flow does.
+            for key, value in dagster_properties.items():
+                writer = writer.tableProperty(key, value)
+            if table_slice.partition_dimensions:
+                partition_transforms = _partition_transforms(
+                    context.asset_partitions_def
+                )
+                writer = writer.partitionedBy(
+                    *[
+                        partition_transform(partition_dimension.partition_expr)
+                        for partition_transform, partition_dimension in zip(
+                            partition_transforms, table_slice.partition_dimensions
+                        )
+                    ]
+                )
 
         getattr(writer, mode)()
 
@@ -193,6 +224,12 @@ class SparkIcebergIOManager(ConfigurableIOManagerFactory):
     namespace: str
     spark_config: dict[str, Any] | None = Field(default=None)
     remote_url: str | None = Field(default=None)
+    property_name_prefix: str = Field(
+        default=DEFAULT_PROPERTY_NAME_PREFIX,
+        description="Optional prefix applied to dagster-managed table and snapshot "
+        "property keys (e.g. 'dagster/' produces 'dagster/dagster-run-id'). User-supplied "
+        "table properties are never prefixed. Empty by default for backward compatibility.",
+    )
 
     def create_io_manager(self, context) -> DbIOManager:
         return DbIOManager(
