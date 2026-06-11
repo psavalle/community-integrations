@@ -14,6 +14,7 @@ import pytest
 pytest.importorskip("pyspark")
 
 from dagster._core.storage.db_io_manager import TableSlice
+from pyspark.errors import AnalysisException
 
 from dagster_iceberg.io_manager.spark import (
     SparkIcebergDbClient,
@@ -196,6 +197,44 @@ def test_handle_output_alters_user_properties_on_existing_table():
         if call.args and "ALTER TABLE" in call.args[0]
     ]
     assert alter_calls == ["ALTER TABLE db.t SET TBLPROPERTIES ('owner' = 'data-team')"]
+
+
+# --- create-race tolerance (req 4) ---------------------------------------------
+
+
+def test_handle_output_create_race_falls_back_to_overwrite():
+    connection, obj, writer = _connection(table_exists=False)
+    # First write (create) raises an already-exists error; the fallback writer
+    # is a fresh writeTo whose overwritePartitions must be called.
+    writer.create.side_effect = AnalysisException(
+        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view db.t"
+    )
+    fallback_writer = _chainable_writer()
+    obj.writeTo.side_effect = [writer, fallback_writer]
+
+    handler = SparkIcebergTypeHandler()
+    handler.handle_output(
+        context=_output_context(),
+        table_slice=_table_slice(),
+        obj=obj,
+        connection=connection,
+    )
+
+    fallback_writer.overwritePartitions.assert_called_once()
+
+
+def test_handle_output_create_unrelated_error_reraises():
+    connection, obj, writer = _connection(table_exists=False)
+    writer.create.side_effect = AnalysisException("some other unrelated failure")
+
+    handler = SparkIcebergTypeHandler()
+    with pytest.raises(AnalysisException, match="unrelated"):
+        handler.handle_output(
+            context=_output_context(),
+            table_slice=_table_slice(),
+            obj=obj,
+            connection=connection,
+        )
 
 
 # --- output metadata (req 8) ---------------------------------------------------

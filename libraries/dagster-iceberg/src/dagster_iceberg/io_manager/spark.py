@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
@@ -8,6 +9,7 @@ try:
     from pyspark.sql.functions import days, hours, months
 except ImportError as e:
     raise ImportError("Please install dagster-iceberg with the 'spark' extra.") from e
+
 from dagster import (
     ConfigurableIOManagerFactory,
     MultiPartitionsDefinition,
@@ -41,6 +43,37 @@ except ImportError:
     from dagster._core.definitions.partition import (  # type: ignore[reportMissingImports]
         ScheduleType,
     )
+
+# Spark Connect / Spark exceptions raised when a table is created concurrently
+# between our existence check and the create commit. Collected into a tuple
+# (rather than reassigning names) so import location differences across pyspark
+# versions don't break type checking.
+_concurrent_create_exceptions: list[type[BaseException]] = []
+try:
+    from pyspark.errors import AnalysisException
+
+    _concurrent_create_exceptions.append(AnalysisException)
+except ImportError:  # pragma: no cover - depends on pyspark version
+    pass
+try:
+    from pyspark.errors.exceptions.connect import SparkConnectGrpcException
+
+    _concurrent_create_exceptions.append(SparkConnectGrpcException)
+except ImportError:  # pragma: no cover - depends on pyspark version
+    pass
+_CONCURRENT_CREATE_EXCEPTIONS: tuple[type[BaseException], ...] = tuple(
+    _concurrent_create_exceptions
+)
+
+logger = logging.getLogger("dagster_iceberg.io_manager.spark")
+
+# Markers that indicate a table was created concurrently between our existence
+# check and the create commit. See the catch in ``handle_output``.
+_TABLE_ALREADY_EXISTS_MARKERS = (
+    "org.apache.iceberg.exceptions.AlreadyExistsException",
+    "org.apache.iceberg.exceptions.CommitFailedException",
+    "TABLE_OR_VIEW_ALREADY_EXISTS",
+)
 
 if TYPE_CHECKING:
     from pyspark.sql._typing import OptionalPrimitiveType
@@ -84,11 +117,7 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
             **definition_metadata.get("table_properties", {}),
         }
 
-        writer = obj.writeTo(table_name)
-        # Record dagster-managed properties in the snapshot summary on every write
-        # (parity with the pyiceberg flow's snapshot_properties).
-        for key, value in dagster_properties.items():
-            writer = writer.option(f"snapshot-property.{key}", value)
+        writer = self._base_writer(obj, table_name, dagster_properties)
 
         mode = "overwritePartitions" if table_exists else "create"
         if mode == "create":
@@ -109,7 +138,30 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
                     ]
                 )
 
-        getattr(writer, mode)()
+        try:
+            getattr(writer, mode)()
+        except _CONCURRENT_CREATE_EXCEPTIONS as exc:
+            # The table may have been created by a concurrent run between our
+            # existence check and this commit. If so, fall back to overwriting
+            # partitions on the now-existing table instead of failing.
+            if mode == "create" and any(
+                marker in str(exc) for marker in _TABLE_ALREADY_EXISTS_MARKERS
+            ):
+                logger.debug(
+                    "Table %s was created concurrently; overwriting partitions "
+                    "instead [%s]",
+                    table_name,
+                    exc,
+                )
+                # Rebuild a writer valid for an existing table (tableProperty /
+                # partitionedBy are only valid on create).
+                self._base_writer(
+                    obj, table_name, dagster_properties
+                ).overwritePartitions()
+                # Surface user properties via ALTER TABLE below.
+                table_exists = True
+            else:
+                raise
 
         # DataFrameWriterV2.tableProperty is only valid on create, so apply user
         # table properties to a pre-existing table via ALTER TABLE.
@@ -122,6 +174,22 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
             )
 
         self._add_output_metadata(context, table_name, obj, connection)
+
+    @staticmethod
+    def _base_writer(
+        obj: DataFrame,
+        table_name: str,
+        dagster_properties: dict[str, str],
+    ):
+        """Build a DataFrameWriterV2 carrying dagster-managed snapshot properties.
+
+        Used for both the initial write and the concurrent-create fallback so the
+        snapshot summary always records the dagster-managed properties.
+        """
+        writer = obj.writeTo(table_name)
+        for key, value in dagster_properties.items():
+            writer = writer.option(f"snapshot-property.{key}", value)
+        return writer
 
     @staticmethod
     def _add_output_metadata(
