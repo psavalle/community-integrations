@@ -260,6 +260,56 @@ def test_get_partition_field_name_prefix_invalid_config_type(
 
 
 @pytest.mark.parametrize(
+    ("resource_config", "expected"),
+    [
+        ({"default_table_properties": {"x": "y"}}, {"x": "y"}),
+        ({"default_table_properties": {}}, {}),
+        ({}, {}),
+        (None, {}),
+    ],
+)
+def test_get_default_table_properties(
+    mock_type_handler: MockTypeHandler,
+    resource_config: dict,
+    expected: dict,
+):
+    context = build_output_context(resource_config=resource_config)
+    assert mock_type_handler._get_default_table_properties(context) == expected
+
+
+def test_handle_output_merges_default_table_properties(
+    catalog: Catalog,
+    table_slice: TableSlice,
+    sample_data: pa.Table,
+    mock_table_writer: Mock,
+    table: IcebergTable,
+):
+    """Default table properties merge with metadata; metadata wins on conflicts."""
+    context = build_output_context(
+        definition_metadata={
+            "table_properties": {"shared": "from_metadata", "meta_only": "m"}
+        },
+        resource_config={
+            "default_table_properties": {"shared": "from_default", "default_only": "d"}
+        },
+        run_id=str(uuid4()),
+    )
+    handler = MockTypeHandler()
+    handler.handle_output(
+        context=context,
+        table_slice=table_slice,
+        obj=sample_data,
+        connection=catalog,
+    )
+    call_kwargs = mock_table_writer.call_args[1]
+    assert call_kwargs["table_properties"] == {
+        "shared": "from_metadata",
+        "meta_only": "m",
+        "default_only": "d",
+    }
+
+
+@pytest.mark.parametrize(
     ("resource_config", "definition_metadata", "expected_prefix"),
     [
         ({"config": {"property_name_prefix": "dagster/"}}, {}, "dagster/"),

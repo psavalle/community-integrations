@@ -61,7 +61,12 @@ class IcebergBaseTypeHandler(DbTypeHandler[U], Generic[U]):
         """Stores pyarrow types in Iceberg table"""
         metadata = context.definition_metadata or {}
 
-        table_properties_usr = metadata.get("table_properties", {})
+        # IO-manager-level default table properties are merged with the per-asset
+        # table_properties metadata, with metadata taking precedence on conflicts.
+        table_properties_usr = {
+            **self._get_default_table_properties(context),
+            **metadata.get("table_properties", {}),
+        }
         partition_spec_update_mode = metadata.get("partition_spec_update_mode", "error")
         schema_update_mode = metadata.get("schema_update_mode", "error")
 
@@ -131,6 +136,15 @@ class IcebergBaseTypeHandler(DbTypeHandler[U], Generic[U]):
         return context.definition_metadata.get(
             "partition_field_name_prefix", partition_field_name_prefix
         )
+
+    def _get_default_table_properties(self, context: OutputContext) -> dict:
+        """Get default_table_properties from the IO manager config, if configured."""
+        if context.resource_config is None:
+            return {}
+        default_table_properties = context.resource_config.get(
+            "default_table_properties"
+        )
+        return dict(default_table_properties) if default_table_properties else {}
 
     def _get_property_name_prefix(self, context: OutputContext) -> str:
         """Get property_name_prefix from asset definition metadata if available, otherwise fall back to IO manager config."""

@@ -49,6 +49,7 @@ class _IcebergTableIOManagerResourceConfig(TypedDict):
     db_io_manager: DbIOManagerImplementation
     partition_spec_update_mode: PartitionSpecUpdateMode
     schema_update_mode: SchemaUpdateMode
+    default_table_properties: dict[str, str]
 
 
 @preview
@@ -264,6 +265,12 @@ class IcebergIOManager(ConfigurableIOManagerFactory):
         default=DbIOManagerImplementation.default,
         description="The implementation of the DbIOManager to use. 'default' uses the dagster default 'DbIOManager'."
         " 'custom' uses the custom 'CustomDbIOManager' that allows you to use additional mappings. See <docs>.",
+    )
+    default_table_properties: dict[str, str] = Field(
+        default_factory=dict,
+        description="Default Iceberg table properties applied to every table written by"
+        " this IO manager. Merged with per-asset 'table_properties' metadata, which takes"
+        " precedence on conflicting keys.",
     )
 
     @staticmethod

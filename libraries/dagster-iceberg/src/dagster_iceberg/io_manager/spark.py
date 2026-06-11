@@ -74,6 +74,15 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
             include_partition_key=True,
         )
 
+        # IO-manager-level default table properties merged with per-asset
+        # table_properties metadata, which takes precedence on conflicts. These
+        # are user properties and are never prefixed.
+        definition_metadata = context.definition_metadata or {}
+        user_table_properties = {
+            **(resource_config.get("default_table_properties") or {}),
+            **definition_metadata.get("table_properties", {}),
+        }
+
         writer = obj.writeTo(table_name)
         # Record dagster-managed properties in the snapshot summary on every write
         # (parity with the pyiceberg flow's snapshot_properties).
@@ -83,9 +92,9 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
         mode = "overwritePartitions" if table_exists else "create"
         if mode == "create":
             # tableProperty is only valid on create; mirror the dagster-managed
-            # properties onto the table itself, like the pyiceberg flow does.
-            for key, value in dagster_properties.items():
-                writer = writer.tableProperty(key, value)
+            # and user properties onto the table itself, like the pyiceberg flow.
+            for key, value in {**dagster_properties, **user_table_properties}.items():
+                writer = writer.tableProperty(key, str(value))
             if table_slice.partition_dimensions:
                 partition_transforms = _partition_transforms(
                     context.asset_partitions_def
@@ -100,6 +109,16 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
                 )
 
         getattr(writer, mode)()
+
+        # DataFrameWriterV2.tableProperty is only valid on create, so apply user
+        # table properties to a pre-existing table via ALTER TABLE.
+        if table_exists and user_table_properties:
+            assignments = ", ".join(
+                f"'{key}' = '{value}'" for key, value in user_table_properties.items()
+            )
+            connection.sql(
+                f"ALTER TABLE {table_name} SET TBLPROPERTIES ({assignments})"
+            )
 
     def _load_table(
         self, table_slice: TableSlice, connection: SparkSession
@@ -229,6 +248,12 @@ class SparkIcebergIOManager(ConfigurableIOManagerFactory):
         description="Optional prefix applied to dagster-managed table and snapshot "
         "property keys (e.g. 'dagster/' produces 'dagster/dagster-run-id'). User-supplied "
         "table properties are never prefixed. Empty by default for backward compatibility.",
+    )
+    default_table_properties: dict[str, Any] | None = Field(
+        default=None,
+        description="Default Iceberg table properties applied to every table written by"
+        " this IO manager. Merged with per-asset 'table_properties' metadata, which takes"
+        " precedence on conflicting keys.",
     )
 
     def create_io_manager(self, context) -> DbIOManager:

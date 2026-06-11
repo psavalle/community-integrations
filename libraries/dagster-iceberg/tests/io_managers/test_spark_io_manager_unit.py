@@ -34,11 +34,13 @@ def _chainable_writer() -> MagicMock:
 def _output_context(
     *,
     resource_config: dict | None = None,
+    definition_metadata: dict | None = None,
     run_id: str = "run-123",
     partition_key: str | None = None,
 ) -> MagicMock:
     context = MagicMock()
     context.resource_config = resource_config
+    context.definition_metadata = definition_metadata or {}
     context.run_id = run_id
     context.has_asset_partitions = partition_key is not None
     context.partition_key = partition_key
@@ -135,3 +137,50 @@ def test_handle_output_existing_table_overwrites_partitions():
     writer.create.assert_not_called()
     # tableProperty is only valid on create, so it must not be used here.
     writer.tableProperty.assert_not_called()
+
+
+# --- default_table_properties (req 7) ------------------------------------------
+
+
+def test_handle_output_merges_default_table_properties_on_create():
+    connection, obj, writer = _connection(table_exists=False)
+    handler = SparkIcebergTypeHandler()
+    handler.handle_output(
+        context=_output_context(
+            resource_config={
+                "default_table_properties": {"shared": "from_default", "d": "1"}
+            },
+            definition_metadata={
+                "table_properties": {"shared": "from_metadata", "m": "2"}
+            },
+        ),
+        table_slice=_table_slice(),
+        obj=obj,
+        connection=connection,
+    )
+    table_props = {
+        call.args[0]: call.args[1] for call in writer.tableProperty.call_args_list
+    }
+    # metadata wins on conflicts; defaults fill in the rest
+    assert table_props["shared"] == "from_metadata"
+    assert table_props["d"] == "1"
+    assert table_props["m"] == "2"
+
+
+def test_handle_output_alters_user_properties_on_existing_table():
+    connection, obj, writer = _connection(table_exists=True)
+    handler = SparkIcebergTypeHandler()
+    handler.handle_output(
+        context=_output_context(
+            resource_config={"default_table_properties": {"owner": "data-team"}},
+        ),
+        table_slice=_table_slice(),
+        obj=obj,
+        connection=connection,
+    )
+    alter_calls = [
+        call.args[0]
+        for call in connection.sql.call_args_list
+        if call.args and "ALTER TABLE" in call.args[0]
+    ]
+    assert alter_calls == ["ALTER TABLE db.t SET TBLPROPERTIES ('owner' = 'data-team')"]
