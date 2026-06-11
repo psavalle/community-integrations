@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Sequence
 from typing import Literal, Union
 
@@ -12,6 +13,9 @@ from dagster._core.storage.db_io_manager import DbTypeHandler, TableSlice
 from pydantic import Field, field_validator
 from pyiceberg import table as ibt
 from pyiceberg.catalog import Catalog
+from pyiceberg.io import S3_FORCE_VIRTUAL_ADDRESSING, S3_RETRY_STRATEGY_IMPL
+
+logger = logging.getLogger("dagster_iceberg.io_manager.polars")
 
 from dagster_iceberg import handler as _handler
 from dagster_iceberg import io_manager as _io_manager
@@ -37,6 +41,23 @@ def _get_polars_storage_options(table: ibt.Table) -> dict[str, str] | None:
         value = properties.get(pyiceberg_key)
         if value is not None:
             storage_options[polars_key] = str(value)
+
+    # PyIceberg's `s3.force-virtual-addressing` toggles virtual-hosted-style
+    # addressing. The object-store (Rust) backend Polars uses calls this
+    # `aws_virtual_hosted_style_request` and expects a "true"/"false" string.
+    force_virtual = properties.get(S3_FORCE_VIRTUAL_ADDRESSING)
+    if force_virtual is not None:
+        storage_options["aws_virtual_hosted_style_request"] = (
+            "true" if str(force_virtual).lower() in ("true", "1") else "false"
+        )
+
+    # `s3.retry-strategy-impl` is a PyIceberg-specific Python class path and has no
+    # object-store equivalent, so it cannot be forwarded to Polars.
+    if S3_RETRY_STRATEGY_IMPL in properties:
+        logger.debug(
+            "Ignoring '%s': no object-store/Polars equivalent.",
+            S3_RETRY_STRATEGY_IMPL,
+        )
 
     if "aws_endpoint_url" in storage_options:
         storage_options.setdefault("aws_allow_http", "true")
