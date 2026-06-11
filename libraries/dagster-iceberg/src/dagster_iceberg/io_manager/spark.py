@@ -115,13 +115,17 @@ class SparkIcebergDbClient(DbClient[SparkSession]):
         table_slice: TableSlice,
         connection: SparkSession,
     ) -> None:
-        """Ensures that the schema for an Iceberg table exists."""
-        schema_name = (
-            f"{table_slice.database}.{table_slice.schema}"
-            if table_slice.database
-            else table_slice.schema
-        )
-        connection.sql(f"CREATE SCHEMA IF NOT EXISTS {schema_name}")
+        """Ensures that the schema for an Iceberg table exists.
+
+        Supports nested namespaces (e.g. ``top.nested.deep``) by creating each
+        cumulative level so catalogs that require parent namespaces to exist are
+        handled correctly.
+        """
+        prefix = f"{table_slice.database}." if table_slice.database else ""
+        levels = table_slice.schema.split(".")
+        for i in range(1, len(levels) + 1):
+            schema_name = f"{prefix}{'.'.join(levels[:i])}"
+            connection.sql(f"CREATE SCHEMA IF NOT EXISTS {schema_name}")
 
     @staticmethod
     @contextmanager

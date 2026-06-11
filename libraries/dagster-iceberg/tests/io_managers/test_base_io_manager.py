@@ -2,7 +2,6 @@ import pytest
 from dagster import OutputContext, build_output_context
 from dagster._core.storage.db_io_manager import TableSlice
 from pyiceberg.catalog import Catalog
-from pyiceberg.exceptions import NoSuchNamespaceError
 
 from dagster_iceberg.config import IcebergCatalogConfig
 from dagster_iceberg.io_manager.arrow import PyArrowIcebergIOManager
@@ -23,10 +22,19 @@ def io_manager(
 
 
 @pytest.fixture
-def table_slice_unknown_schema() -> TableSlice:
+def table_slice_new_schema() -> TableSlice:
     return TableSlice(
         table="some_table",
-        schema="this_namespace_does_not_exist",
+        schema="a_brand_new_namespace",
+        partition_dimensions=[],
+    )
+
+
+@pytest.fixture
+def table_slice_nested_schema() -> TableSlice:
+    return TableSlice(
+        table="some_table",
+        schema="top.nested.deep",
         partition_dimensions=[],
     )
 
@@ -56,6 +64,7 @@ def test_iceberg_db_client_with_known_schema(
     table_slice_known_schema: TableSlice,
     catalog: Catalog,
 ):
+    """An already-existing namespace is handled idempotently (no error)."""
     iceberg_db_client.ensure_schema_exists(
         context=output_context,
         table_slice=table_slice_known_schema,
@@ -63,18 +72,37 @@ def test_iceberg_db_client_with_known_schema(
     )
 
 
-def test_iceberg_db_client_with_unknown_schema(
+def test_iceberg_db_client_creates_unknown_schema(
     iceberg_db_client: IcebergDbClient,
     output_context: OutputContext,
-    table_slice_unknown_schema: TableSlice,
+    table_slice_new_schema: TableSlice,
     catalog: Catalog,
 ):
-    with pytest.raises(
-        NoSuchNamespaceError,
-        match="Namespace does not exist: this_namespace_does_not_exist",
-    ):
-        iceberg_db_client.ensure_schema_exists(
-            context=output_context,
-            table_slice=table_slice_unknown_schema,
-            connection=catalog,
-        )
+    """A missing namespace is created rather than raising."""
+    assert (table_slice_new_schema.schema,) not in catalog.list_namespaces()
+
+    iceberg_db_client.ensure_schema_exists(
+        context=output_context,
+        table_slice=table_slice_new_schema,
+        connection=catalog,
+    )
+
+    assert (table_slice_new_schema.schema,) in catalog.list_namespaces()
+
+
+def test_iceberg_db_client_creates_nested_schema(
+    iceberg_db_client: IcebergDbClient,
+    output_context: OutputContext,
+    table_slice_nested_schema: TableSlice,
+    catalog: Catalog,
+):
+    """Nested namespaces are created level by level."""
+    iceberg_db_client.ensure_schema_exists(
+        context=output_context,
+        table_slice=table_slice_nested_schema,
+        connection=catalog,
+    )
+
+    assert ("top",) in catalog.list_namespaces()
+    assert ("top", "nested") in catalog.list_namespaces(("top",))
+    assert ("top", "nested", "deep") in catalog.list_namespaces(("top", "nested"))

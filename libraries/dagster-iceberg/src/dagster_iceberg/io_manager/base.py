@@ -66,7 +66,15 @@ class IcebergDbClient(DbClient):
         table_slice: TableSlice,
         connection: Catalog,
     ) -> None:
-        connection.list_namespaces(table_slice.schema)
+        """Ensures the namespace exists, creating it (and any parents) if needed.
+
+        Supports nested namespaces (e.g. ``top.nested.deep``) by creating each
+        cumulative level so catalogs that require parent namespaces to exist are
+        handled correctly.
+        """
+        levels = table_slice.schema.split(".")
+        for i in range(1, len(levels) + 1):
+            connection.create_namespace_if_not_exists(tuple(levels[:i]))
 
     @staticmethod
     def get_select_statement(table_slice: TableSlice) -> str:
@@ -154,8 +162,8 @@ class IcebergIOManager(ConfigurableIOManagerFactory):
         If you do not provide a schema, Dagster will determine a schema based on the assets and ops using
         the I/O manager. For assets, the schema will be determined from the asset key, as in the above example.
         For ops, the schema can be specified by including a "schema" entry in output metadata. If none
-        of these is provided, the schema will default to "public". The I/O manager will check if the namespace
-        exists in the Iceberg catalog. It does not automatically create the namespace if it does not exist.
+        of these is provided, the schema will default to "public". The I/O manager will create the namespace
+        in the Iceberg catalog if it does not already exist, including nested namespaces (e.g. "top.nested.deep").
 
         .. code-block:: python
 
