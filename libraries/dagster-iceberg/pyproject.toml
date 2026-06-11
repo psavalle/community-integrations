@@ -111,6 +111,9 @@ ignore = [
 
 [tool.pytest.ini_options]
 cache_dir = "./.cache/pytest"
+markers = [
+  "slow: marks tests as slow (e.g. multiprocessing concurrency tests)",
+]
 
 [tool.ty.environment]
 python-version = "3.11"

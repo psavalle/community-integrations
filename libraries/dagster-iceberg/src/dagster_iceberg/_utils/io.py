@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from enum import Enum
 from typing import TYPE_CHECKING, Final
 
@@ -19,7 +20,10 @@ from dagster_iceberg._utils.partitions import (
     update_table_partition_spec,
 )
 from dagster_iceberg._utils.properties import update_table_properties
-from dagster_iceberg._utils.retries import IcebergOperationWithRetry
+from dagster_iceberg._utils.retries import (
+    IcebergOperationException,
+    IcebergOperationWithRetry,
+)
 from dagster_iceberg._utils.schema import update_table_schema
 from dagster_iceberg.version import __version__ as dagster_iceberg_version
 
@@ -112,6 +116,10 @@ class UpsertOptions(BaseModel):
 
 DEFAULT_WRITE_MODE: Final[WriteMode] = WriteMode.overwrite
 DEFAULT_PARTITION_FIELD_NAME_PREFIX: Final[str] = "part"
+# Iceberg serializes commits, so concurrent writers to the same table (e.g. one
+# Dagster run per partition) lose commit races and must refresh + retry. The
+# default is generous so heavy partition fan-out converges instead of failing.
+DEFAULT_WRITE_RETRIES: Final[int] = 10
 
 
 def table_writer(
@@ -190,49 +198,48 @@ def table_writer(
     if table_exists(catalog, table_path):
         logger.debug("Updating existing table")
         table = catalog.load_table(table_path)
-        # Check if the table has partition dimensions set
-        num_partition_fields = len(table.spec().fields)
-        logger.debug(
-            "Current table version has %s partition fields",
-            num_partition_fields,
-        )
-        # Check if schema matches. If not, update
-        update_table_schema(
+        _update_existing_table(
             table=table,
-            new_table_schema=data.schema,
+            table_slice=table_slice,
+            data=data,
             schema_update_mode=schema_update_mode,
+            partition_spec_update_mode=partition_spec_update_mode,
+            partition_field_name_prefix=partition_field_name_prefix,
+            partition_dimensions=partition_dimensions,
+            table_properties=table_properties,
         )
-        # Check if partitions match. If not, update
-        if (partition_dimensions is not None) or (num_partition_fields > 0):
-            update_table_partition_spec(
-                # Refresh metadata just in case a partition column was dropped
-                table=table.refresh(),
-                table_slice=table_slice,
-                partition_spec_update_mode=partition_spec_update_mode,
-                partition_field_name_prefix=partition_field_name_prefix,
-            )
-        if table_properties is not None:
-            update_table_properties(
-                table=table,
-                current_table_properties=table.properties,
-                new_table_properties=table_properties,
-            )
     else:
         logger.debug("Creating new table")
-        table = create_table(
+        table, created = create_table(
             catalog=catalog,
             table_path=table_path,
             schema=data.schema,
             properties=(table_properties if table_properties is not None else {}),
         )
-        if partition_dimensions is not None:
-            update_table_partition_spec(
+        if created:
+            if partition_dimensions is not None:
+                # When creating new tables with dagster partitions, we always
+                # update the partition spec.
+                with _tolerate_concurrent_update(table, "partition spec"):
+                    update_table_partition_spec(
+                        table=table,
+                        table_slice=table_slice,
+                        partition_spec_update_mode="update",
+                        partition_field_name_prefix=partition_field_name_prefix,
+                    )
+        else:
+            # We lost a create race: another writer created the table first.
+            # Converge on the same logic as the existing-table branch.
+            logger.debug("Table was created concurrently; applying updates instead")
+            _update_existing_table(
                 table=table,
                 table_slice=table_slice,
-                # When creating new tables with dagster partitions, we always update
-                # the partition spec
-                partition_spec_update_mode="update",
+                data=data,
+                schema_update_mode=schema_update_mode,
+                partition_spec_update_mode=partition_spec_update_mode,
                 partition_field_name_prefix=partition_field_name_prefix,
+                partition_dimensions=partition_dimensions,
+                table_properties=table_properties,
             )
 
     row_filter: E.BooleanExpression
@@ -271,6 +278,87 @@ def table_writer(
         )
     else:
         raise ValueError(f"Unexpected write mode: {write_mode}")
+
+
+# Exceptions that indicate another writer concurrently mutated the table. They are
+# tolerated for metadata-only updates (schema/spec/properties) because the data
+# write that follows has its own retry loop and will surface genuine conflicts.
+_CONCURRENT_UPDATE_EXCEPTIONS: Final = (
+    CommitFailedException,
+    TableAlreadyExistsError,
+    IcebergOperationException,
+)
+
+
+@contextmanager
+def _tolerate_concurrent_update(table: iceberg_table.Table, description: str):
+    """Swallow concurrent-commit errors for best-effort metadata updates.
+
+    ``ValueError`` is intentionally NOT caught: the ``schema_update_mode`` /
+    ``partition_spec_update_mode`` "error" paths raise ``ValueError`` to surface
+    genuine mismatches to the user, and must keep propagating.
+    """
+    try:
+        yield
+    except _CONCURRENT_UPDATE_EXCEPTIONS as exc:
+        logger.warning(
+            "Tolerating concurrent %s update; another writer likely won the race: %s",
+            description,
+            exc,
+        )
+        try:
+            table.refresh()
+        except Exception:  # noqa: BLE001 - refresh is best-effort
+            logger.debug(
+                "Failed to refresh table after concurrent %s update", description
+            )
+
+
+def _update_existing_table(
+    table: iceberg_table.Table,
+    table_slice: TableSlice,
+    data: pa.Table,
+    schema_update_mode: str,
+    partition_spec_update_mode: str,
+    partition_field_name_prefix: str,
+    partition_dimensions: Sequence[TablePartitionDimension] | None,
+    table_properties: dict[str, str] | None,
+) -> None:
+    """Apply schema/partition-spec/property updates to an existing table.
+
+    Each update is best-effort with respect to concurrent writers: a commit that
+    loses a race is logged and skipped (the writer that won already applied an
+    equivalent change), while user-facing ``ValueError`` mismatches still raise.
+    """
+    num_partition_fields = len(table.spec().fields)
+    logger.debug(
+        "Current table version has %s partition fields",
+        num_partition_fields,
+    )
+    # Check if schema matches. If not, update
+    with _tolerate_concurrent_update(table, "schema"):
+        update_table_schema(
+            table=table,
+            new_table_schema=data.schema,
+            schema_update_mode=schema_update_mode,
+        )
+    # Check if partitions match. If not, update
+    if (partition_dimensions is not None) or (num_partition_fields > 0):
+        with _tolerate_concurrent_update(table, "partition spec"):
+            update_table_partition_spec(
+                # Refresh metadata just in case a partition column was dropped
+                table=table.refresh(),
+                table_slice=table_slice,
+                partition_spec_update_mode=partition_spec_update_mode,
+                partition_field_name_prefix=partition_field_name_prefix,
+            )
+    if table_properties is not None:
+        with _tolerate_concurrent_update(table, "properties"):
+            update_table_properties(
+                table=table,
+                current_table_properties=table.properties,
+                new_table_properties=table_properties,
+            )
 
 
 def get_expression_row_filter(
@@ -318,8 +406,12 @@ def create_table(
     table_path: str,
     schema: pa.Schema,
     properties: dict[str, str],
-) -> iceberg_table.Table:
-    """Creates an iceberg table and retries on failure
+) -> tuple[iceberg_table.Table, bool]:
+    """Creates an iceberg table, tolerating concurrent creation.
+
+    Only ``CommitFailedException`` is retried. ``TableAlreadyExistsError`` means a
+    concurrent writer created the table first; rather than failing (retrying a
+    create that can never succeed), we load and return the existing table.
 
     Args:
         catalog (Catalog): PyIceberg catalogs supported by this library. See <https://py.iceberg.apache.org/configuration/#catalogs>.
@@ -327,17 +419,26 @@ def create_table(
         schema (pa.Schema): PyArrow schema
         properties (Dict[str, str]): Table properties
 
-    Raises:
-        RetryError: Raised when the commit fails after the maximum number of retries
+    Returns:
+        tuple[Table, bool]: The table and whether this call actually created it
+            (``False`` if it was created concurrently by another writer).
     """
-    IcebergCreateTableWithRetry(catalog=catalog).execute(
-        retries=3,
-        exception_types=(CommitFailedException, TableAlreadyExistsError),
-        table_path=table_path,
-        schema=schema,
-        properties=properties,
-    )
-    return catalog.load_table(table_path)
+    try:
+        IcebergCreateTableWithRetry(catalog=catalog).execute(
+            retries=3,
+            exception_types=CommitFailedException,
+            table_path=table_path,
+            schema=schema,
+            properties=properties,
+        )
+    except (TableAlreadyExistsError, IcebergOperationException) as exc:
+        logger.warning(
+            "Table %s was created concurrently; loading the existing table: %s",
+            table_path,
+            exc,
+        )
+        return catalog.load_table(table_path), False
+    return catalog.load_table(table_path), True
 
 
 class IcebergCreateTableWithRetry(IcebergOperationWithRetry):
@@ -375,7 +476,7 @@ def overwrite_table(
         RetryError: Raised when the commit fails after the maximum number of retries
     """
     IcebergTableOverwriterWithRetry(table=table).execute(
-        retries=3,
+        retries=DEFAULT_WRITE_RETRIES,
         exception_types=CommitFailedException,
         data=data,
         overwrite_filter=overwrite_filter,
@@ -389,7 +490,7 @@ def append_to_table(
     snapshot_properties: dict[str, str] | None = None,
 ):
     IcebergTableAppenderWithRetry(table=table).execute(
-        retries=3,
+        retries=DEFAULT_WRITE_RETRIES,
         exception_types=CommitFailedException,
         data=data,
         snapshot_properties=snapshot_properties,
@@ -412,7 +513,7 @@ def upsert_to_table(
         RetryError: Raised when the commit fails after the maximum number of retries
     """
     IcebergTableUpserterWithRetry(table=table).execute(
-        retries=3,
+        retries=DEFAULT_WRITE_RETRIES,
         exception_types=CommitFailedException,
         data=data,
         upsert_options=upsert_options,
