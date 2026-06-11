@@ -4,10 +4,7 @@ from typing import TYPE_CHECKING, Generic, TypeVar, cast
 import pyarrow as pa
 from dagster import (
     InputContext,
-    MetadataValue,
     OutputContext,
-    TableColumn,
-    TableSchema,
 )
 from dagster._annotations import public
 from dagster._core.storage.db_io_manager import DbTypeHandler, TableSlice
@@ -19,6 +16,7 @@ from dagster_iceberg._utils import (
     DEFAULT_PROPERTY_NAME_PREFIX,
     DEFAULT_WRITE_MODE,
     WriteMode,
+    build_column_schema_metadata,
     preview,
     table_writer,
 )
@@ -98,16 +96,15 @@ class IcebergBaseTypeHandler(DbTypeHandler[U], Generic[U]):
 
         current_snapshot = cast("Snapshot", table_.current_snapshot())
 
+        column_schema = build_column_schema_metadata(
+            table_.schema().model_dump()["fields"]
+        )
         context.add_output_metadata(
             {
-                "table_columns": MetadataValue.table_schema(
-                    TableSchema(
-                        columns=[
-                            TableColumn(name=f["name"], type=str(f["type"]))
-                            for f in table_.schema().model_dump()["fields"]
-                        ],
-                    ),
-                ),
+                # Canonical Dagster key so the UI renders the schema tab.
+                "dagster/column_schema": column_schema,
+                # Kept for backward compatibility with existing consumers.
+                "table_columns": column_schema,
                 **current_snapshot.model_dump(),
             },
         )

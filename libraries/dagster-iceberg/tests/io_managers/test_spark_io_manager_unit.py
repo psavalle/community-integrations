@@ -51,12 +51,24 @@ def _table_slice() -> TableSlice:
     return TableSlice(table="t", schema="db", partition_dimensions=[])
 
 
-def _connection(*, table_exists: bool) -> tuple[MagicMock, MagicMock, MagicMock]:
+def _spark_field(name: str, type_str: str) -> MagicMock:
+    field = MagicMock()
+    field.name = name
+    field.dataType.simpleString.return_value = type_str
+    return field
+
+
+def _connection(
+    *, table_exists: bool, snapshots: list | None = None
+) -> tuple[MagicMock, MagicMock, MagicMock]:
     connection = MagicMock()
     connection.catalog.tableExists.return_value = table_exists
+    # Snapshots metadata query (used by _add_output_metadata).
+    connection.sql.return_value.collect.return_value = snapshots or []
     writer = _chainable_writer()
     obj = MagicMock()
     obj.writeTo.return_value = writer
+    obj.schema.fields = [_spark_field("a", "int"), _spark_field("b", "string")]
     return connection, obj, writer
 
 
@@ -184,3 +196,31 @@ def test_handle_output_alters_user_properties_on_existing_table():
         if call.args and "ALTER TABLE" in call.args[0]
     ]
     assert alter_calls == ["ALTER TABLE db.t SET TBLPROPERTIES ('owner' = 'data-team')"]
+
+
+# --- output metadata (req 8) ---------------------------------------------------
+
+
+def test_handle_output_emits_metadata():
+    snap_row = MagicMock()
+    snap_row.asDict.return_value = {"snapshot_id": 123, "operation": "append"}
+    connection, obj, writer = _connection(table_exists=False, snapshots=[snap_row])
+    context = _output_context()
+
+    handler = SparkIcebergTypeHandler()
+    handler.handle_output(
+        context=context,
+        table_slice=_table_slice(),
+        obj=obj,
+        connection=connection,
+    )
+
+    context.add_output_metadata.assert_called_once()
+    metadata = context.add_output_metadata.call_args.args[0]
+    assert "dagster/column_schema" in metadata
+    assert "table_columns" in metadata
+    schema = metadata["dagster/column_schema"].value
+    assert [c.name for c in schema.columns] == ["a", "b"]
+    # snapshot details merged in (stringified)
+    assert metadata["snapshot_id"] == "123"
+    assert metadata["operation"] == "append"

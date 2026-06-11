@@ -29,6 +29,7 @@ from pydantic import Field
 from dagster_iceberg._utils import preview
 from dagster_iceberg._utils.io import (
     DEFAULT_PROPERTY_NAME_PREFIX,
+    build_column_schema_metadata,
     build_dagster_properties,
 )
 
@@ -119,6 +120,37 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
             connection.sql(
                 f"ALTER TABLE {table_name} SET TBLPROPERTIES ({assignments})"
             )
+
+        self._add_output_metadata(context, table_name, obj, connection)
+
+    @staticmethod
+    def _add_output_metadata(
+        context: OutputContext,
+        table_name: str,
+        obj: DataFrame,
+        connection: SparkSession,
+    ) -> None:
+        """Emit dagster/column_schema and the latest Iceberg snapshot details."""
+        column_schema = build_column_schema_metadata(
+            [
+                {"name": field.name, "type": field.dataType.simpleString()}
+                for field in obj.schema.fields
+            ]
+        )
+        metadata: dict = {
+            # Canonical Dagster key so the UI renders the schema tab.
+            "dagster/column_schema": column_schema,
+            # Kept for parity with the pyiceberg flow.
+            "table_columns": column_schema,
+        }
+        snapshots = connection.sql(
+            f"SELECT * FROM {table_name}.snapshots ORDER BY committed_at DESC LIMIT 1"
+        ).collect()
+        if snapshots:
+            metadata.update(
+                {key: str(value) for key, value in snapshots[0].asDict().items()}
+            )
+        context.add_output_metadata(metadata)
 
     def _load_table(
         self, table_slice: TableSlice, connection: SparkSession

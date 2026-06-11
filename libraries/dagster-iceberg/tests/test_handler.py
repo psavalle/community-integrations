@@ -346,6 +346,39 @@ def test_get_property_name_prefix(
     assert mock_type_handler._get_property_name_prefix(context) == expected_prefix
 
 
+def test_handle_output_emits_column_schema_metadata(
+    mock_catalog: Mock,
+    table_slice: TableSlice,
+    sample_data: pa.Table,
+    mock_table_writer: Mock,
+):
+    """Output metadata includes dagster/column_schema (and table_columns) + snapshot."""
+    context = Mock()
+    context.definition_metadata = {}
+    context.output_metadata = {}
+    context.run_id = str(uuid4())
+    context.has_asset_partitions = False
+    context.resource_config = {"config": {}}
+
+    handler = MockTypeHandler()
+    handler.handle_output(
+        context=context,
+        table_slice=table_slice,
+        obj=sample_data,
+        connection=mock_catalog,
+    )
+
+    context.add_output_metadata.assert_called_once()
+    metadata = context.add_output_metadata.call_args.args[0]
+    assert "dagster/column_schema" in metadata
+    assert "table_columns" in metadata
+    assert metadata["dagster/column_schema"] == metadata["table_columns"]
+    schema = metadata["dagster/column_schema"].value
+    assert [c.name for c in schema.columns] == ["col1", "col2"]
+    # snapshot details are merged in
+    assert metadata["snapshot_id"] == "test_snapshot"
+
+
 def test_handle_output_upsert_with_definition_metadata(
     catalog: Catalog,
     table_slice: TableSlice,
