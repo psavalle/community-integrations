@@ -237,6 +237,61 @@ def test_handle_output_create_unrelated_error_reraises():
         )
 
 
+# --- read / write options (req 5) ----------------------------------------------
+
+
+def test_write_options_applied():
+    connection, obj, writer = _connection(table_exists=False)
+    handler = SparkIcebergTypeHandler()
+    handler.handle_output(
+        context=_output_context(
+            resource_config={"write_options": {"merge-schema": "true"}}
+        ),
+        table_slice=_table_slice(),
+        obj=obj,
+        connection=connection,
+    )
+    writer.options.assert_called_once_with(**{"merge-schema": "true"})
+
+
+def test_read_options_use_reader_path():
+    connection = MagicMock()
+    reader_df = MagicMock()
+    connection.read.options.return_value.table.return_value = reader_df
+    context = MagicMock()
+    context.resource_config = {"read_options": {"vectorization-enabled": "false"}}
+
+    handler = SparkIcebergTypeHandler()
+    result = handler.load_input(
+        context=context,
+        table_slice=TableSlice(table="t", schema="db", partition_dimensions=[]),
+        connection=connection,
+    )
+
+    connection.read.options.assert_called_once_with(
+        **{"vectorization-enabled": "false"}
+    )
+    connection.read.options.return_value.table.assert_called_once_with("db.t")
+    connection.sql.assert_not_called()
+    assert result is reader_df
+
+
+def test_read_without_options_uses_sql():
+    connection = MagicMock()
+    context = MagicMock()
+    context.resource_config = {}
+
+    handler = SparkIcebergTypeHandler()
+    handler.load_input(
+        context=context,
+        table_slice=TableSlice(table="t", schema="db", partition_dimensions=[]),
+        connection=connection,
+    )
+
+    connection.sql.assert_called_once()
+    connection.read.options.assert_not_called()
+
+
 # --- output metadata (req 8) ---------------------------------------------------
 
 

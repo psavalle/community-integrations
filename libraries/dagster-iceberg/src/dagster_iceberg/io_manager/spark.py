@@ -117,7 +117,8 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
             **definition_metadata.get("table_properties", {}),
         }
 
-        writer = self._base_writer(obj, table_name, dagster_properties)
+        write_options = resource_config.get("write_options") or {}
+        writer = self._base_writer(obj, table_name, dagster_properties, write_options)
 
         mode = "overwritePartitions" if table_exists else "create"
         if mode == "create":
@@ -156,7 +157,7 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
                 # Rebuild a writer valid for an existing table (tableProperty /
                 # partitionedBy are only valid on create).
                 self._base_writer(
-                    obj, table_name, dagster_properties
+                    obj, table_name, dagster_properties, write_options
                 ).overwritePartitions()
                 # Surface user properties via ALTER TABLE below.
                 table_exists = True
@@ -180,6 +181,7 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
         obj: DataFrame,
         table_name: str,
         dagster_properties: dict[str, str],
+        write_options: dict[str, Any] | None = None,
     ):
         """Build a DataFrameWriterV2 carrying dagster-managed snapshot properties.
 
@@ -187,6 +189,8 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
         snapshot summary always records the dagster-managed properties.
         """
         writer = obj.writeTo(table_name)
+        if write_options:
+            writer = writer.options(**write_options)
         for key, value in dagster_properties.items():
             writer = writer.option(f"snapshot-property.{key}", value)
         return writer
@@ -221,10 +225,30 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
         context.add_output_metadata(metadata)
 
     def _load_table(
-        self, table_slice: TableSlice, connection: SparkSession
+        self,
+        table_slice: TableSlice,
+        connection: SparkSession,
+        read_options: dict[str, Any] | None = None,
     ) -> DataFrame:
-        """Reads a PySpark dataframe from an Iceberg table."""
-        return connection.sql(SparkIcebergDbClient.get_select_statement(table_slice))
+        """Reads a PySpark dataframe from an Iceberg table.
+
+        When no read options are configured the existing SQL path is used
+        unchanged. When read options are present they are applied via the
+        DataFrameReader, then column projection and partition filtering are
+        applied on the resulting DataFrame.
+        """
+        if not read_options:
+            return connection.sql(
+                SparkIcebergDbClient.get_select_statement(table_slice)
+            )
+
+        table_name = SparkIcebergDbClient.get_table_name(table_slice)
+        df = connection.read.options(**read_options).table(table_name)
+        if table_slice.columns:
+            df = df.select(*table_slice.columns)
+        if table_slice.partition_dimensions:
+            df = df.where(_partition_where_clause(table_slice.partition_dimensions))
+        return df
 
     def load_input(
         self,
@@ -233,7 +257,8 @@ class SparkIcebergTypeHandler(DbTypeHandler[DataFrame]):
         connection: SparkSession,
     ) -> DataFrame:
         """Reads a PySpark dataframe from an Iceberg table."""
-        return self._load_table(table_slice, connection)
+        read_options = (context.resource_config or {}).get("read_options")
+        return self._load_table(table_slice, connection, read_options)
 
     @property
     def supported_types(self) -> Sequence[type[object]]:
@@ -354,6 +379,16 @@ class SparkIcebergIOManager(ConfigurableIOManagerFactory):
         description="Default Iceberg table properties applied to every table written by"
         " this IO manager. Merged with per-asset 'table_properties' metadata, which takes"
         " precedence on conflicting keys.",
+    )
+    read_options: dict[str, Any] | None = Field(
+        default=None,
+        description="Iceberg read options passed to the Spark DataFrameReader. See "
+        "<https://iceberg.apache.org/docs/latest/spark-configuration/#read-options>.",
+    )
+    write_options: dict[str, Any] | None = Field(
+        default=None,
+        description="Iceberg write options passed to the Spark DataFrameWriterV2. See "
+        "<https://iceberg.apache.org/docs/latest/spark-configuration/#write-options>.",
     )
 
     def create_io_manager(self, context) -> DbIOManager:
