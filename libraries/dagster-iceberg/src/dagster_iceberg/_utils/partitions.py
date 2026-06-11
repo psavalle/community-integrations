@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Generic, TypeVar, cast
 from dagster._core.definitions import TimeWindow
 from pyiceberg import expressions as E
 from pyiceberg import types as T
+from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.expressions.literals import literal
 from pyiceberg.transforms import IdentityTransform
 
@@ -278,7 +279,9 @@ def update_table_partition_spec(
     PyIcebergPartitionSpecUpdaterWithRetry(table=table).execute(
         # 3 retries per partition dimension
         retries=(3 * len(partition_dimensions) if len(partition_dimensions) > 0 else 3),
-        exception_types=ValueError,
+        # CommitFailedException is retried so concurrent writers that race to
+        # update the partition spec refresh and re-diff against the latest table.
+        exception_types=(ValueError, CommitFailedException),
         table_slice=table_slice,
         partition_spec_update_mode=partition_spec_update_mode,
         partition_field_name_prefix=partition_field_name_prefix,

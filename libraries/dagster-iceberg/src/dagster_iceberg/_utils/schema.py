@@ -3,6 +3,7 @@ from functools import cached_property
 
 import pyarrow as pa
 from pyiceberg import table
+from pyiceberg.exceptions import CommitFailedException
 
 from dagster_iceberg._utils.retries import IcebergOperationWithRetry
 
@@ -14,7 +15,9 @@ def update_table_schema(
 ):
     IcebergSchemaUpdaterWithRetry(table=table).execute(
         retries=6,
-        exception_types=ValueError,
+        # CommitFailedException is retried so concurrent writers that race to
+        # update the schema refresh and re-diff against the latest table state.
+        exception_types=(ValueError, CommitFailedException),
         new_table_schema=new_table_schema,
         schema_update_mode=schema_update_mode,
     )
